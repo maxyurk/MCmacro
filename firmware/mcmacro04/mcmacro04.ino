@@ -21,10 +21,12 @@
 
 #include "src/USBHIDKeyboard.h"
 
-#define KEY_COUNT 4
+#include "src/keymap.h"
+
 #define STABLE_THRESHOLD 5
 
-const uint8_t keyPins[KEY_COUNT] = { 14, 15, 16, 17 };
+// Keycap side, USB at the top: SW2, SW1, SW4, SW3.
+const uint8_t keyPins[KEY_COUNT] = { 15, 14, 16, 17 };
 
 typedef enum { RELEASED,
                PRESSED } ButtonState;
@@ -37,51 +39,36 @@ typedef struct {
 SwitchState switchStates[KEY_COUNT];
 
 void handleKeyPress(uint8_t index) {
-  switch (index) {
-    case 0: // Copy (Ctrl+C)
-      Keyboard_press(KEY_LEFT_CTRL);
-      Keyboard_press('c');
-      delay(10);
-      Keyboard_releaseAll();
-      break;
-
-    case 1: // Paste (Ctrl+V)
-      Keyboard_press(KEY_LEFT_CTRL);
-      Keyboard_press('v');
-      delay(10);
-      Keyboard_releaseAll();
-      break;
-
-    case 2: // Undo (Ctrl+Z)
-      Keyboard_press(KEY_LEFT_CTRL);
-      Keyboard_press('z');
-      delay(10);
-      Keyboard_releaseAll();
-      break;
-
-    case 3: // Redo (Ctrl+Y)
-      Keyboard_press(KEY_LEFT_CTRL);
-      Keyboard_press('y');
-      delay(10);
-      Keyboard_releaseAll();
-      break;
+  uint8_t mods = keymap[2 * index];
+  uint8_t usage = keymap[2 * index + 1];
+  if (!usage) return;
+  if (mods == KEYMAP_MEDIA) {
+    MediaKey_press(usage);
+    delay(10);
+    MediaKey_release();
+  } else {
+    Keyboard_shortcut(mods, usage);
+    delay(10);
+    Keyboard_releaseAll();
   }
 }
 
 // Initialize pins and USB
 void setup(void) {
   for (uint8_t i = 0; i < KEY_COUNT; i++) {
-    pinMode(keyPins[i], INPUT_PULLUP);
+    pinMode(keyPins[i], INPUT); // R5–R8 pull down; the switch connects to VBUS.
     switchStates[i].state = RELEASED;
     switchStates[i].stableCount = 0;
   }
+  keymapInit();
   USBInit();
 }
 
 // Main loop
 void loop(void) {
+  keymapService();
   for (uint8_t i = 0; i < KEY_COUNT; i++) {
-    bool pressed = (digitalRead(keyPins[i]) == LOW);
+    bool pressed = (digitalRead(keyPins[i]) == HIGH);
     SwitchState *sw = &switchStates[i];
 
     if (sw->state == RELEASED) {

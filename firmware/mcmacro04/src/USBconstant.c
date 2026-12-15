@@ -16,6 +16,53 @@
  */
 #include "USBconstant.h"
 
+__code uint8_t ReportDescriptor[] = {
+  // --- Report ID 1: 通常キーボード ---
+  0x05, 0x01,       // Usage Page (Generic Desktop)
+  0x09, 0x06,       // Usage (Keyboard)
+  0xA1, 0x01,       // Collection (Application)
+    0x85, 0x01,       // Report ID = 1
+    0x05, 0x07,       //   Usage Page (Keyboard)
+    0x19, 0xE0, 0x29, 0xE7,
+    0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,  // Modifier (8bit)
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,  // Reserved
+    // Host LED output, including the reserved padding bits.
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05,
+    0x75, 0x01, 0x95, 0x05, 0x91, 0x02,
+    0x75, 0x03, 0x95, 0x01, 0x91, 0x03,
+    0x75, 0x08, 0x95, 0x06,
+    0x15, 0x00, 0x25, 0xFF,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0xE7, 0x81, 0x00,  // Keycode (6byte)
+  0xC0,
+
+  // --- Report ID 2: Consumer Control (音量キー) ---
+  0x05, 0x0C,       // Usage Page (Consumer Devices)
+  0x09, 0x01,       // Usage (Consumer Control)
+  0xA1, 0x01,       // Collection (Application)
+    0x85, 0x02,       // Report ID = 2
+    0x15, 0x00,       // Logical Minimum (0)
+    0x26, 0xFF, 0x03, // Logical Maximum (0x03FF)
+    0x19, 0x00,       // Usage Minimum (0)
+    0x2A, 0xFF, 0x03, // Usage Maximum (0x03FF)
+    0x75, 0x10,       // Report Size (16 bits)
+    0x95, 0x01,       // Report Count (1)
+    0x81, 0x00,       // Input (Data, Array)
+  0xC0
+};
+
+// A separate, non-keyboard HID interface can be opened by WebHID even when
+// the operating system has exclusive access to keyboard input.
+__code uint8_t ConfigReportDescriptor[] = {
+    0x06, 0x4D, 0xFF,             // vendor-defined usage page 0xFF4D
+    0x09, 0x01, 0xA1, 0x01,       // usage 1, application collection
+    0x85, CONFIG_REPORT_ID,
+    0x09, 0x02, 0x15, 0x00, 0x26, 0xFF, 0x00,
+    0x75, 8, 0x95, CONFIG_REPORT_SIZE - 1,
+    0xB1, 0x02,                   // Feature (Data, Variable, Absolute)
+    0xC0
+};
+
 // Device descriptor
 __code USB_Descriptor_Device_t DeviceDescriptor = {
     .Header = {.Size = sizeof(USB_Descriptor_Device_t), .Type = DTYPE_Device},
@@ -29,11 +76,11 @@ __code USB_Descriptor_Device_t DeviceDescriptor = {
 
     .VendorID = 0x1209,
     .ProductID = 0xEC00,
-    .ReleaseNumber = VERSION_BCD(1, 0, 0),
+    .ReleaseNumber = VERSION_BCD(1, 1, 0),
 
     .ManufacturerStrIndex = 1,
     .ProductStrIndex = 2,
-    .SerialNumStrIndex = 3,
+    .SerialNumStrIndex = NO_DESCRIPTOR, // identical pads are distinguished by USB port
 
     .NumberOfConfigurations = 1};
 
@@ -49,7 +96,7 @@ __code USB_Descriptor_Configuration_t ConfigurationDescriptor = {
                           .Type = DTYPE_Configuration},
 
                .TotalConfigurationSize = sizeof(USB_Descriptor_Configuration_t),
-               .TotalInterfaces = 1,
+               .TotalInterfaces = 2,
 
                .ConfigurationNumber = 1,
                .ConfigurationStrIndex = NO_DESCRIPTOR,
@@ -92,56 +139,33 @@ __code USB_Descriptor_Configuration_t ConfigurationDescriptor = {
                              .EndpointSize = KEYBOARD_EPSIZE,
                              .PollingIntervalMS = 10},
 
-    /*.HID_ReportOUTEndpoint = {.Header = {.Size =
-                                             sizeof(USB_Descriptor_Endpoint_t),
-                                         .Type = DTYPE_Endpoint},
-
-                              .EndpointAddress = KEYBOARD_LED_EPADDR,
-                              .Attributes =
-                                  (EP_TYPE_INTERRUPT | ENDPOINT_ATTR_NO_SYNC |
-                                   ENDPOINT_USAGE_DATA),
-                              .EndpointSize = KEYBOARD_EPSIZE,
-                              .PollingIntervalMS = 10},*/
-};
-
-__code uint8_t ReportDescriptor[] = {
-  // --- Report ID 1: 通常キーボード ---
-  0x05, 0x01,       // Usage Page (Generic Desktop)
-  0x09, 0x06,       // Usage (Keyboard)
-  0xA1, 0x01,       // Collection (Application)
-    0x85, 0x01,       // Report ID = 1
-    0x05, 0x07,       //   Usage Page (Keyboard)
-    0x19, 0xE0, 0x29, 0xE7,
-    0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,  // Modifier (8bit)
-    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,  // Reserved
-    0x75, 0x08, 0x95, 0x06,
-    0x15, 0x00, 0x25, 0xFF,
-    0x05, 0x07, 0x19, 0x00, 0x29, 0xE7, 0x81, 0x00,  // Keycode (6byte)
-  0xC0,
-
-  // --- Report ID 2: Consumer Control (音量キー) ---
-  0x05, 0x0C,       // Usage Page (Consumer Devices)
-  0x09, 0x01,       // Usage (Consumer Control)
-  0xA1, 0x01,       // Collection (Application)
-    0x85, 0x02,       // Report ID = 2
-    0x15, 0x00,       // Logical Minimum (0)
-    0x26, 0xFF, 0x03, // Logical Maximum (0x03FF)
-    0x19, 0x00,       // Usage Minimum (0)
-    0x2A, 0xFF, 0x03, // Usage Maximum (0x03FF)
-    0x75, 0x10,       // Report Size (16 bits)
-    0x95, 0x01,       // Report Count (1)
-    0x81, 0x00,       // Input (Data, Array)
-  0xC0
+    .Config_Interface = {
+        .Header = {.Size = sizeof(USB_Descriptor_Interface_t), .Type = DTYPE_Interface},
+        .InterfaceNumber = CONFIG_INTERFACE,
+        .TotalEndpoints = 1,
+        .Class = HID_CSCP_HIDClass,
+        .SubClass = HID_CSCP_NonBootSubclass,
+        .Protocol = HID_CSCP_NonBootProtocol
+    },
+    .Config_HID = {
+        .Header = {.Size = sizeof(USB_HID_Descriptor_HID_t), .Type = HID_DTYPE_HID},
+        .HIDSpec = VERSION_BCD(1, 1, 0),
+        .TotalReportDescriptors = 1,
+        .HIDReportType = HID_DTYPE_Report,
+        .HIDReportLength = sizeof(ConfigReportDescriptor)
+    },
+    .Config_INEndpoint = {
+        .Header = {.Size = sizeof(USB_Descriptor_Endpoint_t), .Type = DTYPE_Endpoint},
+        .EndpointAddress = CONFIG_EPADDR,
+        .Attributes = EP_TYPE_INTERRUPT,
+        .EndpointSize = CONFIG_EPSIZE,
+        .PollingIntervalMS = 32
+    },
 };
 
 // String Descriptors
 __code uint8_t LanguageDescriptor[] = {0x04, 0x03, 0x09,
                                        0x04}; // Language Descriptor
-__code uint16_t SerialDescriptor[] = {        // Serial String Descriptor
-    (((2 + 1) * 2) | (DTYPE_String << 8)),
-    '0',
-    '4'};
 __code uint16_t ProductDescriptor[] = {
     // Produce String Descriptor
     (((7 + 1) * 2) | (DTYPE_String << 8)),

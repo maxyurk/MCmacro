@@ -19,354 +19,300 @@
  */
 
 #include "USBhandler.h"
+#include "keymap.h"
 
-#include "USBconstant.h"
-
-// Keyboard functions:
-
-void USB_EP2_IN();
-void USB_EP2_OUT();
-
-// clang-format off
-__xdata __at (EP0_ADDR) uint8_t Ep0Buffer[8];
-__xdata __at (EP1_ADDR) uint8_t Ep1Buffer[128];       //on page 47 of data sheet, the receive buffer need to be min(possible packet size+2,64), IN and OUT buffer, must be even address
-// clang-format on
-
-#if (EP1_ADDR + 128) > USER_USB_RAM
-#error "This example needs more USB ram. Increase this setting in menu."
+__xdata __at (EP0_ADDR) uint8_t Ep0Buffer[DEFAULT_ENDP0_SIZE];
+__xdata __at (EP1_ADDR) uint8_t Ep1Buffer[USB_DMA_BANK_SIZE];
+__xdata __at (EP2_ADDR) uint8_t Ep2Buffer[USB_DMA_BANK_SIZE];
+#if (EP2_ADDR + USB_DMA_BANK_SIZE) > USER_USB_RAM
+#error "Select USER CODE w/ 148B USB ram or larger."
 #endif
 
-__data uint16_t SetupLen;
-__data uint8_t SetupReq;
 volatile __xdata uint8_t UsbConfig;
+volatile __xdata uint8_t keyboardProtocol = 1;
+__xdata uint8_t keyboardLedStatus;
+extern volatile __xdata uint8_t UpPoint1_Busy;
+extern __xdata uint8_t HIDKey[8];
+extern __xdata uint8_t MediaReport[2];
 
-__code uint8_t *__data pDescr;
+enum { IDLE, READ_DESCRIPTOR, READ_REPORT, WRITE_MAP, WRITE_LEDS, SET_ADDRESS };
+static uint8_t controlState;
+static uint16_t remaining;
+static uint8_t offset;
+static uint8_t newAddress;
+static uint8_t idleRate[2];
+static const __code uint8_t *descriptor;
+static __xdata uint8_t report[CONFIG_REPORT_SIZE];
 
-volatile uint8_t usbMsgFlags = 0; // uint8_t usbMsgFlags copied from VUSB
+static inline void NOP_Process(void) {}
 
-// 0 is boot protocol, 1 is report protocol
-__xdata uint8_t keyboardProtocol = 1;
+static void stallControl(void) {
+  controlState = IDLE;
+  UEP0_CTRL = bUEP_R_TOG | bUEP_T_TOG | UEP_R_RES_STALL | UEP_T_RES_STALL;
+}
 
-__xdata uint8_t keyboardLedStatus = 0;
+static uint8_t loadChunk(void) {
+  uint8_t length = remaining > DEFAULT_ENDP0_SIZE ? DEFAULT_ENDP0_SIZE : remaining;
+  for (uint8_t i = 0; i < length; ++i) {
+    Ep0Buffer[i] = controlState == READ_DESCRIPTOR ? descriptor[offset] : report[offset];
+    ++offset;
+  }
+  remaining -= length;
+  return length;
+}
 
-inline void NOP_Process(void) {}
+static uint8_t beginRead(uint8_t state, uint8_t size) {
+  if (remaining > size) remaining = size;
+  controlState = state;
+  return loadChunk();
+}
 
-void USB_EP0_SETUP() {
-  __data uint8_t len = USB_RX_LEN;
-  if (len == (sizeof(USB_SETUP_REQ))) {
-    SetupLen = ((uint16_t)UsbSetupBuf->wLengthH << 8) | (UsbSetupBuf->wLengthL);
-    len = 0; // Default is success and upload 0 length
-    SetupReq = UsbSetupBuf->bRequest;
-    usbMsgFlags = 0;
-    if ((UsbSetupBuf->bRequestType & USB_REQ_TYP_MASK) !=
-        USB_REQ_TYP_STANDARD) // Not standard request
-    {
-
-      // here is the commnunication starts, refer to usbFunctionSetup of USBtiny
-      // or usb_setup in usbtiny
-
-      switch ((UsbSetupBuf->bRequestType & USB_REQ_TYP_MASK)) {
-      case USB_REQ_TYP_VENDOR: {
-        switch (SetupReq) {
-        default:
-          len = 0xFF; // command not supported
-          break;
+static uint8_t getDescriptor(void) {
+  uint8_t size;
+  uint8_t type = UsbSetupBuf->wValueH;
+  uint8_t index = UsbSetupBuf->wValueL;
+  if (UsbSetupBuf->bRequestType == 0x80) {
+    switch (type) {
+      case DTYPE_Device:
+        if (index) return 0xFF;
+        descriptor = (const __code uint8_t *)&DeviceDescriptor;
+        size = sizeof(DeviceDescriptor);
+        break;
+      case DTYPE_Configuration:
+        if (index) return 0xFF;
+        descriptor = (const __code uint8_t *)&ConfigurationDescriptor;
+        size = sizeof(ConfigurationDescriptor);
+        break;
+      case DTYPE_String:
+        switch (index) {
+          case 0: descriptor = LanguageDescriptor; break;
+          case 1: descriptor = (const __code uint8_t *)ManufacturerDescriptor; break;
+          case 2: descriptor = (const __code uint8_t *)ProductDescriptor; break;
+          default: return 0xFF;
         }
+        size = descriptor[0];
         break;
-      }
-      case USB_REQ_TYP_CLASS: {
-        // make boot protocol somehow work
-        switch (SetupReq) {
-        case HID_GET_PROTOCOL:
-          Ep0Buffer[0] = keyboardProtocol;
-          len = 1;
-          break;
-        case HID_SET_PROTOCOL:
-          keyboardProtocol = UsbSetupBuf->wValueL;
-          break;
-        case HID_SET_IDLE:
-          break;
-        case HID_SET_REPORT:
-          // LED status for caps lock, num lock, scroll lock, etc
-          break;
-        case HID_GET_REPORT:
-          break;
-        default:
-          len = 0xFF; // command not supported
-          break;
-        }
-        break;
-      }
-      default:
-        len = 0xFF; // command not supported
-        break;
-      }
-
-    } else // Standard request
-    {
-      switch (SetupReq) // Request ccfType
-      {
-      case USB_GET_DESCRIPTOR:
-        switch (UsbSetupBuf->wValueH) {
-        case 1: // Device Descriptor
-          pDescr = (__code uint8_t *)
-              DeviceDescriptor; // Put Device Descriptor into outgoing buffer
-          len = sizeof(USB_Descriptor_Device_t);
-          break;
-        case 2: // Configure Descriptor
-          pDescr = (__code uint8_t *)ConfigurationDescriptor;
-          len = sizeof(USB_Descriptor_Configuration_t);
-          break;
-        case 3:
-          if (UsbSetupBuf->wValueL == 0) {
-            pDescr = LanguageDescriptor;
-          } else if (UsbSetupBuf->wValueL == 1) {
-            pDescr = (__code uint8_t *)ManufacturerDescriptor;
-          } else if (UsbSetupBuf->wValueL == 2) {
-            pDescr = (__code uint8_t *)ProductDescriptor;
-          } else if (UsbSetupBuf->wValueL == 3) {
-            pDescr = (__code uint8_t *)SerialDescriptor;
-          } else {
-            len = 0xff;
-            break;
-          }
-          len = pDescr[0];
-          break;
-        case 0x22:
-          if (UsbSetupBuf->wValueL == 0) {
-            pDescr = (__code uint8_t *)ReportDescriptor;
-            len = ConfigurationDescriptor.HID_KeyboardHID.HIDReportLength;
-          } else {
-            len = 0xff;
-          }
-          break;
-        default:
-          len = 0xff; // Unsupported descriptors or error
-          break;
-        }
-        if (len != 0xff) {
-          if (SetupLen > len) {
-            SetupLen = len; // Limit length
-          }
-          len = SetupLen >= DEFAULT_ENDP0_SIZE
-                    ? DEFAULT_ENDP0_SIZE
-                    : SetupLen; // transmit length for this packet
-          for (__data uint8_t i = 0; i < len; i++) {
-            Ep0Buffer[i] = pDescr[i];
-          }
-          SetupLen -= len;
-          pDescr += len;
-        }
-        break;
-      case USB_SET_ADDRESS:
-        SetupLen = UsbSetupBuf->wValueL; // Save the assigned address
-        break;
-      case USB_GET_CONFIGURATION:
-        Ep0Buffer[0] = UsbConfig;
-        if (SetupLen >= 1) {
-          len = 1;
-        }
-        break;
-      case USB_SET_CONFIGURATION:
-        UsbConfig = UsbSetupBuf->wValueL;
-        break;
-      case USB_GET_INTERFACE:
-        break;
-      case USB_SET_INTERFACE:
-        break;
-      case USB_CLEAR_FEATURE: // Clear Feature
-        if ((UsbSetupBuf->bRequestType & 0x1F) ==
-            USB_REQ_RECIP_DEVICE) // Clear the device featuee.
-        {
-          if ((((uint16_t)UsbSetupBuf->wValueH << 8) | UsbSetupBuf->wValueL) ==
-              0x01) {
-            if (ConfigurationDescriptor.Config.ConfigAttributes & 0x20) {
-              // wake up
-            } else {
-              len = 0xFF; // Failed
-            }
-          } else {
-            len = 0xFF; // Failed
-          }
-        } else if ((UsbSetupBuf->bRequestType & USB_REQ_RECIP_MASK) ==
-                   USB_REQ_RECIP_ENDP) // endpoint
-        {
-          switch (UsbSetupBuf->wIndexL) {
-          case 0x84:
-            UEP4_CTRL =
-                UEP4_CTRL & ~(bUEP_T_TOG | MASK_UEP_T_RES) | UEP_T_RES_NAK;
-            break;
-          case 0x04:
-            UEP4_CTRL =
-                UEP4_CTRL & ~(bUEP_R_TOG | MASK_UEP_R_RES) | UEP_R_RES_ACK;
-            break;
-          case 0x83:
-            UEP3_CTRL =
-                UEP3_CTRL & ~(bUEP_T_TOG | MASK_UEP_T_RES) | UEP_T_RES_NAK;
-            break;
-          case 0x03:
-            UEP3_CTRL =
-                UEP3_CTRL & ~(bUEP_R_TOG | MASK_UEP_R_RES) | UEP_R_RES_ACK;
-            break;
-          case 0x82:
-            UEP2_CTRL =
-                UEP2_CTRL & ~(bUEP_T_TOG | MASK_UEP_T_RES) | UEP_T_RES_NAK;
-            break;
-          case 0x02:
-            UEP2_CTRL =
-                UEP2_CTRL & ~(bUEP_R_TOG | MASK_UEP_R_RES) | UEP_R_RES_ACK;
-            break;
-          case 0x81:
-            UEP1_CTRL =
-                UEP1_CTRL & ~(bUEP_T_TOG | MASK_UEP_T_RES) | UEP_T_RES_NAK;
-            break;
-          case 0x01:
-            UEP1_CTRL =
-                UEP1_CTRL & ~(bUEP_R_TOG | MASK_UEP_R_RES) | UEP_R_RES_ACK;
-            break;
-          default:
-            len = 0xFF; // Unsupported endpoint
-            break;
-          }
-        } else {
-          len = 0xFF; // Unsupported for non-endpoint
-        }
-        break;
-      case USB_SET_FEATURE: // Set Feature
-        if ((UsbSetupBuf->bRequestType & 0x1F) ==
-            USB_REQ_RECIP_DEVICE) // Set  the device featuee.
-        {
-          if ((((uint16_t)UsbSetupBuf->wValueH << 8) | UsbSetupBuf->wValueL) ==
-              0x01) {
-            if (ConfigurationDescriptor.Config.ConfigAttributes & 0x20) {
-              // suspend
-
-              // while ( XBUS_AUX & bUART0_TX );    //Wait till uart0 sending
-              // complete SAFE_MOD = 0x55; SAFE_MOD = 0xAA; WAKE_CTRL =
-              // bWAK_BY_USB | bWAK_RXD0_LO | bWAK_RXD1_LO; //wake up by USB or
-              // RXD0/1 signal PCON |= PD; //sleep SAFE_MOD = 0x55; SAFE_MOD =
-              // 0xAA; WAKE_CTRL = 0x00;
-            } else {
-              len = 0xFF; // Failed
-            }
-          } else {
-            len = 0xFF; // Failed
-          }
-        } else if ((UsbSetupBuf->bRequestType & 0x1F) ==
-                   USB_REQ_RECIP_ENDP) // endpoint
-        {
-          if ((((uint16_t)UsbSetupBuf->wValueH << 8) | UsbSetupBuf->wValueL) ==
-              0x00) {
-            switch (((uint16_t)UsbSetupBuf->wIndexH << 8) |
-                    UsbSetupBuf->wIndexL) {
-            case 0x84:
-              UEP4_CTRL = UEP4_CTRL & (~bUEP_T_TOG) |
-                          UEP_T_RES_STALL; // Set endpoint4 IN STALL
-              break;
-            case 0x04:
-              UEP4_CTRL = UEP4_CTRL & (~bUEP_R_TOG) |
-                          UEP_R_RES_STALL; // Set endpoint4 OUT Stall
-              break;
-            case 0x83:
-              UEP3_CTRL = UEP3_CTRL & (~bUEP_T_TOG) |
-                          UEP_T_RES_STALL; // Set endpoint3 IN STALL
-              break;
-            case 0x03:
-              UEP3_CTRL = UEP3_CTRL & (~bUEP_R_TOG) |
-                          UEP_R_RES_STALL; // Set endpoint3 OUT Stall
-              break;
-            case 0x82:
-              UEP2_CTRL = UEP2_CTRL & (~bUEP_T_TOG) |
-                          UEP_T_RES_STALL; // Set endpoint2 IN STALL
-              break;
-            case 0x02:
-              UEP2_CTRL = UEP2_CTRL & (~bUEP_R_TOG) |
-                          UEP_R_RES_STALL; // Set endpoint2 OUT Stall
-              break;
-            case 0x81:
-              UEP1_CTRL = UEP1_CTRL & (~bUEP_T_TOG) |
-                          UEP_T_RES_STALL; // Set endpoint1 IN STALL
-              break;
-            case 0x01:
-              UEP1_CTRL = UEP1_CTRL & (~bUEP_R_TOG) |
-                          UEP_R_RES_STALL; // Set endpoint1 OUT Stall
-            default:
-              len = 0xFF; // Failed
-              break;
-            }
-          } else {
-            len = 0xFF; // Failed
-          }
-        } else {
-          len = 0xFF; // Failed
-        }
-        break;
-      case USB_GET_STATUS:
-        Ep0Buffer[0] = 0x00;
-        Ep0Buffer[1] = 0x00;
-        if (SetupLen >= 2) {
-          len = 2;
-        } else {
-          len = SetupLen;
-        }
-        break;
-      default:
-        len = 0xff; // Failed
-        break;
-      }
+      default: return 0xFF;
     }
   } else {
-    len = 0xff; // Wrong packet length
+    uint8_t interface = UsbSetupBuf->wIndexL;
+    if (UsbSetupBuf->bRequestType != 0x81 || index || UsbSetupBuf->wIndexH ||
+        interface > CONFIG_INTERFACE) return 0xFF;
+    const __code USB_HID_Descriptor_HID_t *hid = interface == CONFIG_INTERFACE
+        ? &ConfigurationDescriptor.Config_HID : &ConfigurationDescriptor.HID_KeyboardHID;
+    if (type == HID_DTYPE_HID) {
+      descriptor = (const __code uint8_t *)hid;
+      size = sizeof(USB_HID_Descriptor_HID_t);
+    } else if (type == HID_DTYPE_Report) {
+      descriptor = interface == CONFIG_INTERFACE ? ConfigReportDescriptor : ReportDescriptor;
+      size = hid->HIDReportLength;
+    } else {
+      return 0xFF;
+    }
   }
-  if (len == 0xff) {
-    SetupReq = 0xFF;
-    UEP0_CTRL =
-        bUEP_R_TOG | bUEP_T_TOG | UEP_R_RES_STALL | UEP_T_RES_STALL; // STALL
-  } else if (len <=
-             DEFAULT_ENDP0_SIZE) // Tx data to host or send 0-length packet
-  {
-    UEP0_T_LEN = len;
-    UEP0_CTRL = bUEP_R_TOG | bUEP_T_TOG | UEP_R_RES_ACK |
-                UEP_T_RES_ACK; // Expect DATA1, Answer ACK
-  } else {
-    UEP0_T_LEN = 0; // Tx data to host or send 0-length packet
-    UEP0_CTRL = bUEP_R_TOG | bUEP_T_TOG | UEP_R_RES_ACK |
-                UEP_T_RES_ACK; // Expect DATA1, Answer ACK
+  return beginRead(READ_DESCRIPTOR, size);
+}
+
+static void resetEndpoints(void) {
+  UEP1_CTRL = bUEP_AUTO_TOG | UEP_T_RES_NAK | UEP_R_RES_NAK;
+  UEP2_CTRL = bUEP_AUTO_TOG | UEP_T_RES_NAK;
+  UEP1_T_LEN = UEP2_T_LEN = 0;
+  UpPoint1_Busy = 0;
+}
+
+static uint8_t standardRequest(void) {
+  uint8_t type = UsbSetupBuf->bRequestType;
+  uint8_t value = UsbSetupBuf->wValueL;
+  uint8_t index = UsbSetupBuf->wIndexL;
+  switch (UsbSetupBuf->bRequest) {
+    case USB_GET_DESCRIPTOR: return getDescriptor();
+    case USB_SET_ADDRESS:
+      if (type != 0 || value > 127 || remaining) return 0xFF;
+      newAddress = value;
+      controlState = SET_ADDRESS;
+      return 0;
+    case USB_SET_CONFIGURATION:
+      if (type != 0 || value > 1 || remaining) return 0xFF;
+      resetEndpoints();
+      UsbConfig = value;
+      return 0;
+    case USB_GET_CONFIGURATION:
+      if (type != 0x80 || remaining != 1) return 0xFF;
+      Ep0Buffer[0] = UsbConfig;
+      return 1;
+    case USB_GET_INTERFACE:
+      if (type != 0x81 || index > CONFIG_INTERFACE || remaining != 1) return 0xFF;
+      Ep0Buffer[0] = 0;
+      return 1;
+    case USB_SET_INTERFACE:
+      return type == 1 && index <= CONFIG_INTERFACE && value == 0 && !remaining ? 0 : 0xFF;
+    case USB_GET_STATUS: {
+      if (remaining != 2) return 0xFF;
+      uint8_t status = 0;
+      if (type == 0x82) {
+        if (index == KEYBOARD_EPADDR) status = (UEP1_CTRL & MASK_UEP_T_RES) == UEP_T_RES_STALL;
+        else if (index == CONFIG_EPADDR) status = (UEP2_CTRL & MASK_UEP_T_RES) == UEP_T_RES_STALL;
+        else if (index != 0 && index != 0x80) return 0xFF;
+      } else if (type != 0x80 && type != 0x81) return 0xFF;
+      Ep0Buffer[0] = status;
+      Ep0Buffer[1] = 0;
+      return 2;
+    }
+    case USB_CLEAR_FEATURE:
+    case USB_SET_FEATURE: {
+      if (type != 2 || value || UsbSetupBuf->wValueH || remaining) return 0xFF;
+      uint8_t response = UsbSetupBuf->bRequest == USB_SET_FEATURE ? UEP_T_RES_STALL : UEP_T_RES_NAK;
+      if (index == KEYBOARD_EPADDR) {
+        UEP1_CTRL = (UEP1_CTRL & ~(MASK_UEP_T_RES | bUEP_T_TOG)) | response;
+        UpPoint1_Busy = 0;
+      } else if (index == CONFIG_EPADDR) {
+        UEP2_CTRL = (UEP2_CTRL & ~(MASK_UEP_T_RES | bUEP_T_TOG)) | response;
+      } else return 0xFF;
+      return 0;
+    }
+    default: return 0xFF;
   }
 }
 
-void USB_EP0_IN() {
-  switch (SetupReq) {
-  case USB_GET_DESCRIPTOR: {
-    __data uint8_t len = SetupLen >= DEFAULT_ENDP0_SIZE
-                             ? DEFAULT_ENDP0_SIZE
-                             : SetupLen; // send length
-    for (__data uint8_t i = 0; i < len; i++) {
-      Ep0Buffer[i] = pDescr[i];
+static uint8_t hidRequest(void) {
+  uint8_t interface = UsbSetupBuf->wIndexL;
+  uint8_t type = UsbSetupBuf->wValueH;
+  uint8_t id = UsbSetupBuf->wValueL;
+  uint8_t direction = UsbSetupBuf->bRequestType;
+  uint8_t request = UsbSetupBuf->bRequest;
+  if (UsbSetupBuf->wIndexH || interface > CONFIG_INTERFACE || !UsbConfig) return 0xFF;
+  if (request == HID_SET_IDLE && direction == 0x21 && !remaining) {
+    idleRate[interface] = type;
+    return 0;
+  }
+  if (request == HID_GET_IDLE && direction == 0xA1 && remaining == 1) {
+    Ep0Buffer[0] = idleRate[interface];
+    return 1;
+  }
+
+  if (interface == CONFIG_INTERFACE) {
+    if (type != 3 || id != CONFIG_REPORT_ID) return 0xFF;
+    if (request == HID_GET_REPORT && direction == 0xA1) {
+      // Snapshot once so both EP0 packets come from the same committed map.
+      report[0] = CONFIG_REPORT_ID;
+      report[1] = CONFIG_SIGNATURE;
+      report[2] = KEYMAP_VERSION;
+      report[3] = keymapStatus;
+      report[4] = keymapRevision;
+      for (uint8_t i = 0; i < KEYMAP_BYTES; ++i) report[5 + i] = keymap[i];
+      return beginRead(READ_REPORT, sizeof(report));
     }
-    // memcpy( Ep0Buffer, pDescr, len );
-    SetupLen -= len;
-    pDescr += len;
-    UEP0_T_LEN = len;
-    UEP0_CTRL ^= bUEP_T_TOG; // Switch between DATA0 and DATA1
-  } break;
-  case USB_SET_ADDRESS:
-    USB_DEV_AD = USB_DEV_AD & bUDA_GP_BIT | SetupLen;
-    UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
-    break;
-  default:
-    UEP0_T_LEN = 0; // End of transaction
-    UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
-    break;
+    if (request == HID_SET_REPORT && direction == 0x21 &&
+        remaining == sizeof(report) && keymapStatus != KEYMAP_SAVING) {
+      controlState = WRITE_MAP;
+      return 0;
+    }
+    return 0xFF;
+  }
+
+  switch (request) {
+    case HID_GET_PROTOCOL:
+      if (direction != 0xA1 || remaining != 1) return 0xFF;
+      Ep0Buffer[0] = keyboardProtocol;
+      return 1;
+    case HID_SET_PROTOCOL:
+      if (direction != 0x21 || remaining || type || id > 1) return 0xFF;
+      keyboardProtocol = id;
+      return 0;
+    case HID_GET_REPORT:
+      if (direction != 0xA1) return 0xFF;
+      if (id == keyboardProtocol) {
+        uint8_t prefix = keyboardProtocol; // boot protocol has no report IDs
+        report[0] = id;
+        if (type == 1) {
+          for (uint8_t i = 0; i < 8; ++i) report[prefix + i] = HIDKey[i];
+          return beginRead(READ_REPORT, prefix + 8);
+        }
+        if (type == 2) {
+          report[prefix] = keyboardLedStatus;
+          return beginRead(READ_REPORT, prefix + 1);
+        }
+      } else if (keyboardProtocol && id == 2 && type == 1) {
+        report[0] = id;
+        report[1] = MediaReport[0];
+        report[2] = MediaReport[1];
+        return beginRead(READ_REPORT, 3);
+      }
+      return 0xFF;
+    case HID_SET_REPORT:
+      if (direction != 0x21 || type != 2 || id != keyboardProtocol ||
+          remaining != keyboardProtocol + 1) return 0xFF;
+      controlState = WRITE_LEDS;
+      return 0;
+    default: return 0xFF;
   }
 }
 
-void USB_EP0_OUT() {
-  if ((SetupReq == HID_SET_REPORT)) {
-    keyboardLedStatus = Ep0Buffer[0];
+void USB_EP0_SETUP(void) {
+  controlState = IDLE; // A new SETUP cancels the previous data stage.
+  offset = 0;
+  uint8_t length = 0xFF;
+  if (USB_RX_LEN == sizeof(USB_SETUP_REQ)) {
+    remaining = ((uint16_t)UsbSetupBuf->wLengthH << 8) | UsbSetupBuf->wLengthL;
+    switch (UsbSetupBuf->bRequestType & USB_REQ_TYP_MASK) {
+      case USB_REQ_TYP_STANDARD: length = standardRequest(); break;
+      case USB_REQ_TYP_CLASS: length = hidRequest(); break;
+    }
   }
+  if (length == 0xFF) {
+    stallControl();
+    return;
+  }
+  UEP0_T_LEN = length;
+  uint8_t tx = controlState == WRITE_MAP || controlState == WRITE_LEDS ? UEP_T_RES_NAK : UEP_T_RES_ACK;
+  UEP0_CTRL = bUEP_R_TOG | bUEP_T_TOG | UEP_R_RES_ACK | tx;
+}
+
+void USB_EP0_IN(void) {
+  if (controlState == READ_DESCRIPTOR || controlState == READ_REPORT) {
+    UEP0_T_LEN = loadChunk();
+    UEP0_CTRL ^= bUEP_T_TOG;
+  } else {
+    if (controlState == SET_ADDRESS) USB_DEV_AD = (USB_DEV_AD & bUDA_GP_BIT) | newAddress;
+    controlState = IDLE;
+    UEP0_T_LEN = 0;
+    UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
+  }
+}
+
+void USB_EP0_OUT(void) {
+  if (!U_TOG_OK) return; // Duplicate packet from a retransmission.
+  if (controlState == WRITE_MAP) {
+    uint8_t expected = remaining > DEFAULT_ENDP0_SIZE ? DEFAULT_ENDP0_SIZE : remaining;
+    if (!expected || USB_RX_LEN != expected) {
+      stallControl();
+      return;
+    }
+    for (uint8_t i = 0; i < expected; ++i) report[offset++] = Ep0Buffer[i];
+    remaining -= expected;
+    UEP0_CTRL ^= bUEP_R_TOG;
+    if (remaining) return;
+    if (report[0] != CONFIG_REPORT_ID || report[1] != CONFIG_SIGNATURE ||
+        report[2] != KEYMAP_VERSION || report[3] != KEYMAP_READY ||
+        report[4] != keymapRevision || !keymapQueue(&report[5])) {
+      stallControl();
+      return;
+    }
+  } else if (controlState == WRITE_LEDS) {
+    if (USB_RX_LEN != remaining || (keyboardProtocol && Ep0Buffer[0] != 1)) {
+      stallControl();
+      return;
+    }
+    keyboardLedStatus = Ep0Buffer[keyboardProtocol];
+    UEP0_CTRL ^= bUEP_R_TOG;
+  } else {
+    controlState = IDLE; // status OUT after a control read
+    UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
+    return;
+  }
+  controlState = IDLE;
   UEP0_T_LEN = 0;
-  UEP0_CTRL ^= bUEP_R_TOG;
+  UEP0_CTRL = (UEP0_CTRL & bUEP_R_TOG) | bUEP_T_TOG | UEP_R_RES_ACK | UEP_T_RES_ACK; // DATA1 status IN
 }
 
 #pragma save
@@ -472,7 +418,10 @@ void USBInterrupt(void) { // inline not really working in multiple files in SDCC
   // Device mode USB bus reset
   if (UIF_BUS_RST) {
     UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
-    UEP1_CTRL = bUEP_AUTO_TOG | UEP_T_RES_NAK | UEP_R_RES_ACK;
+    resetEndpoints();
+    controlState = IDLE;
+    keyboardProtocol = 1;
+    idleRate[0] = idleRate[1] = 0;
 
     USB_DEV_AD = 0x00;
     UIF_SUSPEND = 0;
@@ -545,10 +494,16 @@ void USBDeviceEndPointCfg() {
   UEP1_DMA = (uint16_t)Ep1Buffer; // Endpoint 1 data transfer address
 #endif
 
-  UEP1_CTRL = bUEP_AUTO_TOG | UEP_T_RES_NAK |
-              UEP_R_RES_ACK; // Endpoint 2 automatically flips the sync flag, IN
-                             // transaction returns NAK, OUT returns ACK
-  UEP4_1_MOD = 0XC0;         // endpoint1 TX RX enable
+#if defined(CH559)
+  UEP2_DMA_H = ((uint16_t)Ep2Buffer >> 8);
+  UEP2_DMA_L = (uint16_t)Ep2Buffer;
+#else
+  UEP2_DMA = (uint16_t)Ep2Buffer;
+#endif
+  // Config transfers use EP0. The required interrupt IN endpoint stays NAK.
+  UEP2_3_MOD = bUEP2_TX_EN;
+  UEP4_1_MOD = bUEP1_TX_EN;
+  resetEndpoints();
   UEP0_CTRL =
       UEP_R_RES_ACK | UEP_T_RES_NAK; // Manual flip, OUT transaction returns
                                      // ACK, IN transaction returns NAK

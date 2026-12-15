@@ -81,6 +81,7 @@ void USBInit(void);
 uint8_t Keyboard_press(__data uint8_t k);
 uint8_t Keyboard_release(__data uint8_t k);
 void Keyboard_releaseAll(void);
+void Keyboard_shortcut(uint8_t modifiers, uint8_t usage);
 
 uint8_t Keyboard_write(__data uint8_t c);
 void Keyboard_print(const char *str);

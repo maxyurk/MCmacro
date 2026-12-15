@@ -29,6 +29,7 @@ extern __xdata __at (EP1_ADDR) uint8_t Ep1Buffer[];
 // clang-format on
 
 extern __xdata uint8_t keyboardLedStatus;
+extern volatile __xdata uint8_t keyboardProtocol;
 
 volatile __xdata uint8_t UpPoint1_Busy =
     0; // Flag of whether upload pointer is busy
@@ -188,20 +189,13 @@ void USB_EP1_IN() {
   UpPoint1_Busy = 0;                                       // Clear busy flag
 }
 
-void USB_EP1_OUT() {
-  if (U_TOG_OK) // Discard unsynchronized packets
-  {
-  }
-}
-
-uint8_t USB_EP1_send() {
+static uint8_t sendReport(uint8_t reportId, const __xdata uint8_t *bytes, uint8_t length) {
   if (UsbConfig == 0) {
     return 0;
   }
 
   __data uint16_t waitWriteCount = 0;
 
-  waitWriteCount = 0;
   while (UpPoint1_Busy) { // wait for 250ms or give up
     waitWriteCount++;
     delayMicroseconds(5);
@@ -209,16 +203,32 @@ uint8_t USB_EP1_send() {
       return 0;
   }
 
-  for (__data uint8_t i = 0; i < sizeof(HIDKey); i++) { // load data for upload
-    Ep1Buffer[64 + i] = HIDKey[i];
+  uint8_t queued = 0;
+  // A bus reset, change of protocol, or halt must not split packet construction
+  // from arming EP1. Only the one short interrupt packet is copied here.
+  __critical {
+    if (UsbConfig && (UEP1_CTRL & MASK_UEP_T_RES) != UEP_T_RES_STALL &&
+        (keyboardProtocol || reportId == 1)) {
+      uint8_t offset = keyboardProtocol; // no ID in the eight-byte boot packet
+      if (offset) Ep1Buffer[0] = reportId;
+      for (uint8_t i = 0; i < length; ++i) Ep1Buffer[offset + i] = bytes[i];
+      UEP1_T_LEN = length + offset;
+      UpPoint1_Busy = 1;
+      UEP1_CTRL = (UEP1_CTRL & ~MASK_UEP_T_RES) | UEP_T_RES_ACK;
+      queued = 1;
+    }
   }
+  return queued;
+}
 
-  UEP1_T_LEN = sizeof(HIDKey); // data length
-  UpPoint1_Busy = 1;
-  UEP1_CTRL = UEP1_CTRL & ~MASK_UEP_T_RES |
-              UEP_T_RES_ACK; // upload data and respond ACK
+static uint8_t USB_EP1_send(void) {
+  return sendReport(1, HIDKey, sizeof(HIDKey));
+}
 
-  return 1;
+void Keyboard_shortcut(uint8_t modifiers, uint8_t usage) {
+  HIDKey[0] = modifiers;
+  HIDKey[2] = usage;
+  USB_EP1_send();
 }
 
 uint8_t Keyboard_press(__data uint8_t k) {
@@ -320,34 +330,13 @@ uint8_t Keyboard_getLEDStatus() {
   return keyboardLedStatus;
 }
 
-uint8_t USB_EP1_send_with_report_id(uint8_t report_id, uint8_t *data, uint8_t len) {
-  if (UsbConfig == 0) return 0;
-
-  while (UpPoint1_Busy);
-  Ep1Buffer[64] = report_id;  // Report ID
-  for (uint8_t i = 0; i < len; i++) {
-    Ep1Buffer[65 + i] = data[i];
-  }
-
-  UEP1_T_LEN = len + 1;
-  UpPoint1_Busy = 1;
-  UEP1_CTRL = UEP1_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
-  return 1;
-}
-
-// Consumer Page Usage ID (HID Usage Tablesより)
-#define HID_CONSUMER_VOLUME_UP     0x00E9
-#define HID_CONSUMER_VOLUME_DOWN   0x00EA
-#define HID_CONSUMER_MUTE          0x00E2
-
-__xdata uint8_t MediaReport[2];       // 16bit Consumer Control Report
 __xdata uint16_t lastMediaKeycode = 0; // 現在押下中のキー記録
 
 uint8_t MediaKey_press(uint16_t keycode) {
   lastMediaKeycode = keycode;
   MediaReport[0] = keycode & 0xFF;
   MediaReport[1] = keycode >> 8;
-  return USB_EP1_send_with_report_id(0x02, MediaReport, 2);
+  return sendReport(2, MediaReport, sizeof(MediaReport));
 }
 
 uint8_t MediaKey_release(void) {
@@ -356,5 +345,5 @@ uint8_t MediaKey_release(void) {
   MediaReport[0] = 0x00;
   MediaReport[1] = 0x00;
   lastMediaKeycode = 0;
-  return USB_EP1_send_with_report_id(0x02, MediaReport, 2);
+  return sendReport(2, MediaReport, sizeof(MediaReport));
 }

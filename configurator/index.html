@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f2">
+  <link rel="icon" href="assets/melonite.png">
+  <link rel="stylesheet" href="style.css">
+  <title>Keymap editor · Melonite</title>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="mast-inner">
+      <div class="brand"><img src="assets/melonite.png" width="38" height="38" alt="">Melonite</div>
+      <div class="connection">
+        <span id="connection-state" class="indicator">Disconnected</span>
+        <button type="button" class="button primary" id="connect">Connect pad</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>Keymap editor</h1>
+      <p>Choose a key, assign a shortcut, and save it to your MCmacro04.</p>
+    </div>
+    <div class="workspace">
+      <section class="layout" aria-labelledby="layout-heading">
+        <div class="section-head"><h2 id="layout-heading">Pad layout</h2><span class="mono model">MCmacro04</span></div>
+        <div class="stage">
+          <div class="hardware">
+            <div class="plug" aria-hidden="true"></div>
+            <div class="keys" id="keys" role="group" aria-label="Pad keys, viewed with the USB port at the top"></div>
+          </div>
+        </div>
+        <p class="orientation">Keycap view <span aria-hidden="true">·</span> USB port at the top</p>
+      </section>
+      <section class="editor" aria-labelledby="editor-heading">
+        <div class="selection"><span class="selection-mark" aria-hidden="true"></span><span id="selected-number" class="mono">Key 1</span></div>
+        <h2 id="editor-heading">Top left</h2>
+        <fieldset id="fields">
+          <legend class="sr-only">Selected key assignment</legend>
+          <label for="action">Action</label>
+          <select id="action">
+            <option value="keyboard">Keyboard shortcut</option>
+            <option value="media">Media control</option>
+            <option value="off">Unassigned</option>
+          </select>
+          <div id="binding-fields">
+            <label for="usage" id="usage-label">Key</label>
+            <select id="usage"></select>
+          </div>
+          <div id="modifier-fields">
+            <span class="label" id="mod-label">Modifiers</span>
+            <div class="modifiers" role="group" aria-labelledby="mod-label">
+              <button type="button" data-mask="1" aria-pressed="false">Ctrl</button>
+              <button type="button" data-mask="2" aria-pressed="false">Shift</button>
+              <button type="button" data-mask="4" aria-pressed="false">Alt</button>
+              <button type="button" data-mask="8" aria-pressed="false" title="Command on macOS, Windows key on Windows">Cmd / Win</button>
+            </div>
+          </div>
+        </fieldset>
+        <div class="assigned"><span class="label">Assignment</span><output id="chord" aria-live="polite"></output></div>
+      </section>
+      <footer class="toolbar">
+        <p role="status" aria-live="polite" id="status">Connect a pad to read its saved keymap.</p>
+        <div class="actions">
+          <button type="button" class="button plain" id="discard" hidden>Discard edits</button>
+          <button type="button" class="button primary" id="save" disabled>Save to pad</button>
+        </div>
+      </footer>
+    </div>
+    <noscript>Enable JavaScript to edit and save a keymap.</noscript>
+  </main>
+</body>
+</html>
